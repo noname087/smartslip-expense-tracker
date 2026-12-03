@@ -3,6 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#059669" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icons/icon-192.png" type="image/png" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="SmartSlip" />
   <title>SmartSlip & Expense Tracker — แอปบันทึกรายรับ-รายจ่ายและสแกนใบเสร็จ (OCR)</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
@@ -85,6 +92,10 @@
 
           <!-- Google Sheets & CSV Tools -->
           <div class="flex items-center gap-1.5">
+            <button id="installAppBtn" type="button" class="hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-sm transition" title="ติดตั้งเป็นแอปบนเครื่อง ใช้ได้แม้ออฟไลน์">
+              <i data-lucide="download" class="w-3.5 h-3.5"></i>
+              <span>ติดตั้งแอป</span>
+            </button>
             <button id="openGoogleSheetsModalBtn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/80 text-emerald-800 text-xs font-semibold transition shadow-sm">
               <span id="gasStatusDot" class="w-2 h-2 rounded-full bg-slate-400"></span>
               <i data-lucide="table-2" class="w-3.5 h-3.5 text-emerald-600"></i>
@@ -874,9 +885,71 @@ function doGet(e) {
         localStorage.setItem(STORAGE_KEY_CAT, JSON.stringify(state.categories));
         localStorage.setItem(STORAGE_KEY_TX, JSON.stringify(state.transactions));
         localStorage.setItem(STORAGE_KEY_GAS, state.gasWebAppUrl || '');
+        return true;
       } catch (e) {
-        // Fallback if quota exceeded
+        // Storage full: tell the user instead of losing data silently
+        if (typeof showToast === 'function') showToast('บันทึกลงเครื่องไม่สำเร็จ พื้นที่เก็บข้อมูลของเบราว์เซอร์เต็ม กรุณา Export CSV เก็บไว้ก่อน', 'danger');
+        return false;
       }
+    }
+
+    // Receipt images live in IndexedDB (much larger than localStorage's ~5 MB).
+    // A transaction only keeps hasReceipt: true; the image is stored under its id.
+    const ReceiptDB = (() => {
+      let dbp = null;
+      function open() {
+        if (!('indexedDB' in window)) return Promise.reject(new Error('no indexedDB'));
+        if (!dbp) dbp = new Promise((res, rej) => {
+          const r = indexedDB.open('smartslip', 1);
+          r.onupgradeneeded = () => r.result.createObjectStore('receipts');
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => { dbp = null; rej(r.error); };
+        });
+        return dbp;
+      }
+      function run(mode, fn) {
+        return open().then(db => new Promise((res, rej) => {
+          const tx = db.transaction('receipts', mode);
+          const req = fn(tx.objectStore('receipts'));
+          tx.oncomplete = () => res(req && req.result);
+          tx.onerror = () => rej(tx.error);
+          tx.onabort = () => rej(tx.error);
+        }));
+      }
+      return {
+        put: (id, dataUrl) => run('readwrite', st => st.put(dataUrl, id)),
+        get: (id) => run('readonly', st => st.get(id)),
+        del: (id) => run('readwrite', st => st.delete(id))
+      };
+    })();
+    function txHasReceipt(tx) { return Boolean(tx && (tx.hasReceipt || tx.receiptDataUrl)); }
+    async function getReceiptImage(tx) {
+      if (!tx) return '';
+      if (tx.receiptDataUrl) return tx.receiptDataUrl;
+      if (!tx.hasReceipt) return '';
+      try { return (await ReceiptDB.get(tx.id)) || ''; } catch (e) { return ''; }
+    }
+    async function storeReceiptFor(tx, dataUrl) {
+      if (!dataUrl) return;
+      try {
+        await ReceiptDB.put(tx.id, dataUrl);
+        tx.hasReceipt = true;
+        tx.receiptDataUrl = '';
+      } catch (e) {
+        // no IndexedDB (rare): keep the old behaviour
+        tx.receiptDataUrl = dataUrl;
+        tx.hasReceipt = true;
+      }
+    }
+    // move images saved by older versions out of localStorage
+    async function migrateReceiptsToDB() {
+      const old = state.transactions.filter(t => t.receiptDataUrl);
+      if (!old.length) return;
+      let moved = 0;
+      for (const t of old) {
+        try { await ReceiptDB.put(t.id, t.receiptDataUrl); t.receiptDataUrl = ''; t.hasReceipt = true; moved++; } catch (e) { break; }
+      }
+      if (moved) saveStateToStorage();
     }
 
     // ============================================================================
@@ -995,7 +1068,7 @@ function doGet(e) {
         categoryName: cat.name,
         note: tx.note,
         amount: tx.amount,
-        hasReceipt: Boolean(tx.receiptDataUrl)
+        hasReceipt: txHasReceipt(tx)
       };
 
       try {
@@ -1037,7 +1110,7 @@ function doGet(e) {
               categoryName: cat.name,
               note: tx.note,
               amount: tx.amount,
-              hasReceipt: Boolean(tx.receiptDataUrl)
+              hasReceipt: txHasReceipt(tx)
             };
           })
         };
@@ -1498,11 +1571,11 @@ function doGet(e) {
     // ============================================================================
     // 6. RECEIPT OCR ENGINE (TESSERACT.JS + SMART MERCHANT & NET TOTAL PARSER)
     // ============================================================================
-    function preprocessImageToDataUrl(imgElement, enhanceContrast) {
+    function preprocessImageToDataUrl(imgElement, enhanceContrast, maxDimOpt, quality) {
       const canvas = document.getElementById('hiddenWorkCanvas');
       const ctx = canvas.getContext('2d');
 
-      const maxDim = 1400;
+      const maxDim = maxDimOpt || 1400;
       let w = imgElement.naturalWidth || imgElement.width || 800;
       let h = imgElement.naturalHeight || imgElement.height || 1000;
       if (w > maxDim || h > maxDim) {
@@ -1529,7 +1602,7 @@ function doGet(e) {
         ctx.putImageData(imgData, 0, 0);
       }
 
-      return canvas.toDataURL('image/jpeg', 0.85);
+      return canvas.toDataURL('image/jpeg', quality || 0.85);
     }
 
     function parseReceiptText(rawText) {
@@ -1680,7 +1753,7 @@ function doGet(e) {
         const processedDataUrl = preprocessImageToDataUrl(img, enhance);
 
         // Save thumbnail dataURL for storing with transaction
-        state.currentReceiptDataUrl = preprocessImageToDataUrl(img, false);
+        state.currentReceiptDataUrl = preprocessImageToDataUrl(img, false, 1100, 0.72);
 
         if (!window.Tesseract) {
           throw new Error('ไลบรารี Tesseract.js ยังโหลดไม่สำเร็จ กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ต');
@@ -1928,7 +2001,7 @@ function doGet(e) {
       tbody.innerHTML = list.map(tx => {
         const cat = getCategoryById(tx.categoryId);
         const isExp = tx.type === 'expense';
-        const hasReceipt = Boolean(tx.receiptDataUrl);
+        const hasReceipt = txHasReceipt(tx);
 
         return `
           <tr class="hover:bg-slate-50/80 transition">
@@ -2313,7 +2386,7 @@ function doGet(e) {
         renderLiveFormBudgetPreview();
       });
 
-      document.getElementById('transactionForm').addEventListener('submit', (e) => {
+      document.getElementById('transactionForm').addEventListener('submit', async (e) => {
         e.preventDefault();
         const amount = parseFloat(document.getElementById('txAmountInput').value);
         const date = document.getElementById('txDateInput').value || getTodayDateStr();
@@ -2337,9 +2410,9 @@ function doGet(e) {
               type: state.formType,
               categoryId,
               amount,
-              note: note || cat.name,
-              receiptDataUrl: state.currentReceiptDataUrl || state.transactions[idx].receiptDataUrl || ''
+              note: note || cat.name
             };
+            if (state.currentReceiptDataUrl) await storeReceiptFor(state.transactions[idx], state.currentReceiptDataUrl);
           }
           showToast('อัปเดตรายการเรียบร้อยแล้ว', 'success');
         } else {
@@ -2350,8 +2423,10 @@ function doGet(e) {
             categoryId,
             amount,
             note: note || cat.name,
-            receiptDataUrl: state.currentReceiptDataUrl || ''
+            receiptDataUrl: '',
+            hasReceipt: false
           };
+          await storeReceiptFor(newTx, state.currentReceiptDataUrl);
           state.transactions.push(newTx);
 
           // Real-time sync to Google Sheets if enabled
@@ -2393,10 +2468,13 @@ function doGet(e) {
         if (viewBtn) {
           const txId = viewBtn.getAttribute('data-view-receipt');
           const tx = state.transactions.find(t => t.id === txId);
-          if (tx && tx.receiptDataUrl) {
-            document.getElementById('receiptModalTitle').textContent = `ใบเสร็จ: ${tx.note || ''} (${formatCurrency(tx.amount)})`;
-            document.getElementById('receiptModalImg').src = tx.receiptDataUrl;
-            document.getElementById('receiptModal').classList.remove('hidden');
+          if (txHasReceipt(tx)) {
+            getReceiptImage(tx).then(src => {
+              if (!src) { showToast('ไม่พบรูปใบเสร็จนี้ในเครื่อง', 'warning'); return; }
+              document.getElementById('receiptModalTitle').textContent = `ใบเสร็จ: ${tx.note || ''} (${formatCurrency(tx.amount)})`;
+              document.getElementById('receiptModalImg').src = src;
+              document.getElementById('receiptModal').classList.remove('hidden');
+            });
           }
           return;
         }
@@ -2424,6 +2502,7 @@ function doGet(e) {
         if (delBtn) {
           const txId = delBtn.getAttribute('data-delete-tx');
           state.transactions = state.transactions.filter(t => t.id !== txId);
+          ReceiptDB.del(txId).catch(() => {});
           saveStateToStorage();
           renderAll();
           showToast('ลบรายการเรียบร้อยแล้ว', 'success');
@@ -2565,6 +2644,29 @@ function doGet(e) {
       });
 
       renderAll();
+      migrateReceiptsToDB();
+      setupPWA();
+    }
+
+    // ============================================================================
+    // PWA: offline cache + install button
+    // ============================================================================
+    function setupPWA() {
+      if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+        navigator.serviceWorker.register('sw.js').catch(() => {});
+      }
+      let deferred = null;
+      const btn = document.getElementById('installAppBtn');
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault(); deferred = e; btn.classList.remove('hidden');
+      });
+      btn.addEventListener('click', async () => {
+        if (!deferred) return;
+        deferred.prompt();
+        try { await deferred.userChoice; } catch (err) {}
+        deferred = null; btn.classList.add('hidden');
+      });
+      window.addEventListener('appinstalled', () => { btn.classList.add('hidden'); showToast('ติดตั้งแอปแล้ว เปิดได้จากหน้าจอหลัก', 'success'); });
     }
 
     window.addEventListener('DOMContentLoaded', initApp);
