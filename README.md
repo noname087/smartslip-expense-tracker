@@ -23,3 +23,11 @@
 ## ไฟล์ในโปรเจกต์
 - `index.html` ตัวแอปทั้งหมด
 - `manifest.webmanifest`, `sw.js`, `icons/` สำหรับติดตั้งเป็นแอปและเปิดแบบออฟไลน์ (ต้องเปิดผ่าน https เช่น GitHub Pages; ถ้าเปิดไฟล์ตรงจากเครื่อง แอปยังใช้งานได้ แต่ติดตั้งไม่ได้)
+- `tailwind.css` หน้าตาของแอป สร้างจาก `tailwind.config.js` และ `tailwind.input.css`
+
+### หน้าตา (Tailwind CSS)
+หน้าเว็บใช้ไฟล์ `tailwind.css` ที่สร้างไว้ล่วงหน้า แทนการโหลด Tailwind Play CDN ทุกครั้งที่เปิด จึงเปิดเร็วขึ้นและไม่มีคำเตือนใน console
+- ถ้าแก้ `index.html` แล้วใช้ class ใหม่ ไม่ต้องทำอะไรเพิ่ม GitHub Action (`.github/workflows/tailwind.yml`) จะสร้าง `tailwind.css` ใหม่ให้เองหลัง push ภายในราว 1 นาที
+- ถ้าจะสร้างเองในเครื่อง: `npx tailwindcss@3.4.17 -i tailwind.input.css -o tailwind.css --minify`
+- ตั้งค่าธีม (สี ฟอนต์) อยู่ใน `tailwind.config.js`
+
